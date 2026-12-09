@@ -23,6 +23,7 @@ const OK: i32 = 0;
 const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
+const EXECUTABLE_ALREADY_IN_USE: i32 = -167;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
 /// What a refused write of the driver's settings says to the user: NvAPI
@@ -30,7 +31,11 @@ const INVALID_USER_PRIVILEGE: i32 = -137;
 /// depending on the driver it does so already at the first write (setting,
 /// profile, application), not only when the session is saved.
 fn write_failed(call: &str, status: i32) -> anyhow::Error {
-    if status == INVALID_USER_PRIVILEGE {
+    if status == EXECUTABLE_ALREADY_IN_USE {
+        anyhow::anyhow!(
+            "{call}: the driver keeps one profile per executable name ({status}); a second entry needs a condition such as a file beside it"
+        )
+    } else if status == INVALID_USER_PRIVILEGE {
         anyhow::anyhow!(
             "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
         )
@@ -161,6 +166,11 @@ fn lookup_name(exe: &str) -> Result<String> {
     Ok(name)
 }
 
+/// A full path as the driver looks it up (for `--exe`).
+pub fn driver_key(exe: &str) -> Result<String> {
+    lookup_name(exe)
+}
+
 pub fn own_path() -> Result<String> {
     let path = std::env::current_exe()?;
     lookup_name(path.to_str().context("executable path is not valid Unicode")?)
@@ -177,63 +187,58 @@ fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The keys `install` writes: the bare names as before, and any `--exe` given as a full path.
-pub fn install_keys(own: &str, extra: &[String]) -> Result<Vec<String>> {
-    let (paths, bare): (Vec<&String>, Vec<&String>) =
-        extra.iter().partition(|e| e.contains(['\\', '/']));
-    let bare: Vec<String> = bare.into_iter().cloned().collect();
-    let mut keys = exe_names(Some(own), &bare);
-    for path in paths {
-        let key = lookup_name(path)?;
-        if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
-            keys.push(key);
-        }
-    }
-    Ok(keys)
-}
-
-/// What `install` does for one application key.
+/// What `install` does for one executable name.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
-    /// The key already resolves to our profile.
+    /// The name already resolves to our profile.
     Already,
-    /// Add this key (a bare name or a full path) to our profile.
-    Add(String),
-    /// Leave it: the key belongs to this other profile, which is not ours to edit.
+    /// Add the name to our profile.
+    Add,
+    /// Set the heap in the profile the driver already applies to the name, which
+    /// belongs to another program (`--foreign`); `--remove` restores it.
+    SetIn(String),
+    /// Leave it: the name belongs to this other profile and `--foreign` was not given.
     Refuse(String),
 }
 
-fn basename(key: &str) -> &str {
-    key.rsplit('\\').next().unwrap_or(key)
-}
-
-/// `--mb` used to write the heap into whatever profile held the name, such as
-/// NVIDIA's own profile for an unrelated game whose executable is also called
-/// `victory.exe`; `--remove` never undid that. It now only writes our profile.
-/// A name held by another program's profile gets a path-specific entry in ours
-/// (the driver applies the most specific match at launch); that is offered for
-/// the running executable, whose path is known, or for a full path passed with `--exe`.
+/// The driver keeps one profile per executable name (`EXECUTABLE_ALREADY_IN_USE`,
+/// also for a full path or a `fileInFolder` entry made through NvAPI), and NVIDIA's
+/// own profile for an unrelated game already lists `victory.exe`, the name Americas
+/// gives custom builds. A name held by another program's profile is therefore only
+/// changed where it is, and only when asked with `--foreign`.
 ///
-/// `matched` is the driver's match for `key`: the application's own key and its profile.
-fn plan(key: &str, matched: Option<(&str, &str)>, own_path: Option<&str>) -> Step {
+/// `matched` is the name of the profile the driver matched for the name.
+fn plan(matched: Option<&str>, foreign: bool) -> Step {
     match matched {
-        None => Step::Add(key.to_owned()),
-        Some((_, profile)) if profile == PROFILE => Step::Already,
-        // A path-specific entry elsewhere: a second one in ours cannot be made, and that one is not ours.
-        Some((app, profile)) if app.contains('\\') => Step::Refuse(profile.to_owned()),
-        Some(_) if key.contains('\\') => Step::Add(key.to_owned()),
-        Some((_, profile)) => match own_path {
-            Some(own) if basename(own).eq_ignore_ascii_case(key) => Step::Add(own.to_owned()),
-            _ => Step::Refuse(profile.to_owned()),
-        },
+        None => Step::Add,
+        Some(profile) if profile == PROFILE => Step::Already,
+        Some(profile) if foreign => Step::SetIn(profile.to_owned()),
+        Some(profile) => Step::Refuse(profile.to_owned()),
     }
 }
 
-/// Whether `install` changes the profile the driver matched: ours, or a bare
-/// name elsewhere that a path entry in ours outranks.
-fn install_reaches(matched_app: &str, profile: &str) -> bool {
-    profile == PROFILE || !matched_app.contains('\\')
+/// What `--remove` does with a heap value found in another program's profile:
+/// only one set by a user (not the driver's own value) is taken back.
+#[derive(Debug, PartialEq, Eq)]
+enum Undo {
+    /// Nothing of ours to take back.
+    Keep,
+    /// Put back the value NVIDIA ships with that profile.
+    RestoreDefault,
+    /// The profile ships no value: delete the setting.
+    Delete,
 }
+
+fn undo(user_set: bool, predefined_valid: bool) -> Undo {
+    match (user_set, predefined_valid) {
+        (false, _) => Undo::Keep,
+        (true, true) => Undo::RestoreDefault,
+        (true, false) => Undo::Delete,
+    }
+}
+
+/// The name Americas gives a custom build's executable.
+pub const AMERICAS_EXE: &str = "victory.exe";
 
 type Session = *mut c_void;
 type Handle = *mut c_void;
@@ -263,11 +268,13 @@ struct Api {
     find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
-    create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
+    create_application: unsafe extern "C" fn(Session, Handle, *mut c_void) -> i32,
     find_application: unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
     set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
     get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
+    delete_setting: unsafe extern "C" fn(Session, Handle, u32) -> i32,
+    restore_setting: unsafe extern "C" fn(Session, Handle, u32) -> i32,
 }
 
 impl Api {
@@ -312,11 +319,13 @@ impl Api {
                 find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
                 create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
                 delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
+                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut c_void) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
                 find_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32>(get(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName")?),
                 set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32>(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
                 get_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32>(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
                 get_profile_info: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32>(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
+                delete_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32) -> i32>(get(0xE4A2_6362, "NvAPI_DRS_DeleteProfileSetting")?),
+                restore_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32) -> i32>(get(0x53F0_381E, "NvAPI_DRS_RestoreProfileDefaultSetting")?),
             })
         }
     }
@@ -369,22 +378,22 @@ impl Drs {
         let (app, same_profile) = effective_application(exe, |key| self.application(key))?;
         // A basename status row may be used to verify --mb, but never for a different profile.
         let label = label.unwrap_or_else(|| if same_profile { exe.rsplit('\\').next().unwrap_or(exe) } else { exe });
-        let (bytes, reachable) = if let Some(app) = app {
+        let bytes = if let Some(app) = app {
             let name = self.profile_name(app.profile)?;
             let bytes = self.heap(app.profile)?;
             println!(
                 "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
                 app.name, describe(bytes)
             );
-            (bytes, same_profile || install_reaches(&app.name, &name))
+            bytes
         } else {
             println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
-            (None, true)
+            None
         };
-        if !reachable {
-            eprintln!("{label}: the driver matched this path in another program's profile; `nv-profile --mb` does not edit other profiles, so change that entry in NVIDIA Profile Inspector instead.");
+        if !same_profile {
+            eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
         }
-        Ok((bytes.map(|b| b >> 20), reachable))
+        Ok((bytes.map(|b| b >> 20), same_profile))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -409,6 +418,35 @@ impl Drs {
             SETTING_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
         }
+    }
+
+    /// The heap setting in `profile`: whether a user set it, and whether the profile ships a value.
+    fn heap_origin(&self, profile: Handle) -> Result<Option<(bool, bool)>> {
+        let mut setting = zeroed::<Setting>();
+        setting.version = version::<Setting>(1);
+        match unsafe {
+            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
+        } {
+            OK => Ok(Some((setting.is_current_predefined == 0, setting.is_predefined_valid != 0))),
+            SETTING_NOT_FOUND => Ok(None),
+            status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
+        }
+    }
+
+    fn undo_heap(&self, profile: Handle, how: &Undo) -> Result<()> {
+        let (call, status) = match how {
+            Undo::Keep => return Ok(()),
+            Undo::RestoreDefault => ("NvAPI_DRS_RestoreProfileDefaultSetting", unsafe {
+                (self.api.restore_setting)(self.session, profile, SHADER_HEAP_SETTING)
+            }),
+            Undo::Delete => ("NvAPI_DRS_DeleteProfileSetting", unsafe {
+                (self.api.delete_setting)(self.session, profile, SHADER_HEAP_SETTING)
+            }),
+        };
+        if status != OK {
+            return Err(write_failed(call, status));
+        }
+        Ok(())
     }
 
     fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
@@ -441,12 +479,32 @@ impl Drs {
         app.version = version::<Application>(1);
         app.app_name = *unicode(exe);
         app.friendly_name = *unicode(exe);
-        let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
+        let status = unsafe {
+            (self.api.create_application)(self.session, profile, (&mut *app as *mut Application).cast())
+        };
         if status != OK {
             let call = format!("NvAPI_DRS_CreateApplication({exe})");
             return Err(write_failed(&call, status));
         }
         Ok(())
+    }
+
+    /// Where the driver's match for `key` is not one of `profiles` with `bytes`, why.
+    fn short_of(&self, key: &str, bytes: u32, profiles: &[String]) -> Result<Option<String>> {
+        Ok(match self.application(key)? {
+            None => Some("no profile matches it".to_owned()),
+            Some(app) => {
+                let name = self.profile_name(app.profile)?;
+                let heap = self.heap(app.profile)?;
+                if !profiles.contains(&name) {
+                    Some(format!("the driver applies \"{name}\" (matched \"{}\")", app.name))
+                } else if heap != Some(bytes) {
+                    Some(format!("\"{name}\" matches, with the shader heap {}", describe(heap)))
+                } else {
+                    None
+                }
+            }
+        })
     }
 
     fn delete_profile(&self, profile: Handle) -> Result<()> {
@@ -487,7 +545,7 @@ pub fn status(extra: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Effective heap in MiB (unset means driver default), and whether `install` can change it.
+/// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
 pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     let drs = Drs::open().ok()?;
@@ -500,7 +558,10 @@ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     }
 }
 
-pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
+/// `names` are bare executable names; `checks` are full paths whose effective
+/// profile must carry the heap, in the driver's session before anything is saved
+/// and again after saving.
+pub fn install(mb: u32, names: &[String], checks: &[String], foreign: bool, dry_run: bool) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
     }
@@ -511,73 +572,89 @@ pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
         None => drs.create_profile(PROFILE)?,
     };
     drs.set_heap(ours, bytes)?;
-    let matched = |key: &str| -> Result<Option<(String, String)>> {
-        drs.application(key)?
-            .map(|app| Ok((app.name, drs.profile_name(app.profile)?)))
-            .transpose()
-    };
-    let mut added: Vec<String> = Vec::new();
-    for exe in keys {
-        let found = matched(exe)?;
-        let mut step = plan(exe, found.as_ref().map(|(a, p)| (a.as_str(), p.as_str())), own_path);
-        // Redirected to the running executable's path: check that key as well.
-        if let Step::Add(key) = &step
-            && key != exe
-        {
-            let found = matched(key)?;
-            step = plan(key, found.as_ref().map(|(a, p)| (a.as_str(), p.as_str())), None);
-        }
-        match step {
+    let mut carriers = vec![PROFILE.to_owned()];
+    for exe in names {
+        let matched = drs.application(exe)?;
+        let profile = matched.as_ref().map(|app| drs.profile_name(app.profile)).transpose()?;
+        match plan(profile.as_deref(), foreign) {
             Step::Already => println!("{exe}: already in \"{PROFILE}\""),
-            Step::Add(key) if added.iter().any(|k| k.eq_ignore_ascii_case(&key)) => {}
-            Step::Add(key) => {
-                drs.add_app(ours, &key)?;
-                if key == *exe {
-                    println!("{exe}: added to \"{PROFILE}\"");
-                } else {
-                    println!(
-                        "{exe}: the name is in another program's profile, left as it is; added \"{key}\" to \"{PROFILE}\" instead"
-                    );
-                }
-                added.push(key);
+            Step::Add => {
+                drs.add_app(ours, exe)?;
+                println!("{exe}: added to \"{PROFILE}\"");
             }
-            Step::Refuse(profile) => println!(
-                "{exe}: in the profile \"{profile}\", which belongs to another program: not changed (pass this executable's full path with --exe to give it an entry of its own)"
+            Step::SetIn(name) => {
+                let handle = matched.expect("a profile was matched").profile;
+                let before = drs.heap(handle)?;
+                drs.set_heap(handle, bytes)?;
+                println!(
+                    "{exe}: in the profile \"{name}\" of another program; the shader heap is set there (it was {}), and `--remove` puts it back",
+                    describe(before)
+                );
+                if !carriers.contains(&name) {
+                    carriers.push(name);
+                }
+            }
+            Step::Refuse(name) => println!(
+                "{exe}: in the profile \"{name}\", which belongs to another program: not changed (--foreign sets the heap there; --remove puts it back)"
             ),
         }
+    }
+    for key in checks {
+        if let Some(why) = drs.short_of(key, bytes, &carriers)? {
+            bail!("{key}: {why}; nothing was saved, the driver's settings are as they were");
+        }
+        println!("{key}: will start with the shader heap at {mb} MiB");
+    }
+    if dry_run {
+        println!("--dry-run: nothing saved");
+        return Ok(());
     }
     drs.save()?;
     drop(drs);
-    println!("shader heap set to {mb} MiB in \"{PROFILE}\"; `larp nv-profile --remove` takes it away.");
-    // Read back what the driver will apply to this executable at launch.
-    if let Some(own) = own_path {
-        let drs = Drs::open()?;
-        match drs.application(own)? {
-            Some(app) if drs.profile_name(app.profile)? == PROFILE && drs.heap(app.profile)? == Some(bytes) => {
-                println!("{own}: the driver now applies \"{PROFILE}\" ({mb} MiB). Start the game again for it to apply.");
-            }
-            Some(app) => bail!(
-                "{own}: the driver still applies the profile \"{}\" (matched \"{}\"); the heap did not reach it. `larp nv-profile --remove` takes our profile away again.",
-                drs.profile_name(app.profile)?,
-                app.name
-            ),
-            None => bail!("{own}: the driver matches no profile after the change; `larp nv-profile --remove` takes ours away again."),
+    // Read back from the saved settings, as a new launch will see them.
+    let drs = Drs::open()?;
+    for key in checks {
+        if let Some(why) = drs.short_of(key, bytes, &carriers)? {
+            bail!("{key}: after saving, {why}. `larp nv-profile --remove` takes it back.");
         }
     }
+    println!(
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+    );
     Ok(())
 }
 
-pub fn remove() -> Result<()> {
+/// Delete our profile, and take back a heap set by a user in another program's
+/// profile that holds one of `names` (where `--foreign` put it).
+pub fn remove(names: &[String]) -> Result<()> {
     let drs = Drs::open()?;
+    let mut changed = false;
+    for exe in names {
+        let Some(app) = drs.application(exe)? else { continue };
+        let name = drs.profile_name(app.profile)?;
+        if name == PROFILE {
+            continue;
+        }
+        let how = match drs.heap_origin(app.profile)? {
+            Some((user_set, predefined_valid)) => undo(user_set, predefined_valid),
+            None => Undo::Keep,
+        };
+        if how != Undo::Keep {
+            drs.undo_heap(app.profile, &how)?;
+            println!("{exe}: the shader heap in \"{name}\" is back to the driver's own ({how:?})");
+            changed = true;
+        }
+    }
     match drs.find_profile(PROFILE)? {
         Some(handle) => {
             drs.delete_profile(handle)?;
-            drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            println!("removed the profile \"{PROFILE}\"; the driver's own settings apply again");
+            changed = true;
         }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+        None => println!("there is no profile \"{PROFILE}\""),
+    }
+    if changed {
+        drs.save()?;
     }
     Ok(())
 }
@@ -638,48 +715,26 @@ mod tests {
     }
 
     #[test]
-    fn install_never_writes_another_programs_profile() {
-        let own = r"C:\Larp\target\release\victory.exe";
-        // The bug: NVIDIA's profile for another game also lists victory.exe.
-        assert_eq!(
-            plan("victory.exe", Some(("victory.exe", "The Culling")), Some(own)),
-            Step::Add(own.to_owned())
-        );
-        // Another name held by a foreign profile, with no known path: left alone.
-        assert_eq!(
-            plan("larp.exe", Some(("larp.exe", "Some Game")), Some(own)),
-            Step::Refuse("Some Game".to_owned())
-        );
-        // A full path given by the user outranks a bare name elsewhere.
-        assert_eq!(
-            plan(r"D:\B\larp.exe", Some(("larp.exe", "Some Game")), None),
-            Step::Add(r"D:\B\larp.exe".to_owned())
-        );
-        // A path entry in another profile is not ours to replace.
-        assert_eq!(
-            plan(own, Some((own, "The Culling")), None),
-            Step::Refuse("The Culling".to_owned())
-        );
-        assert_eq!(plan("larp.exe", Some(("larp.exe", PROFILE)), Some(own)), Step::Already);
-        assert_eq!(plan(own, Some(("victory.exe", PROFILE)), None), Step::Already);
-        assert_eq!(plan("larp.exe", None, Some(own)), Step::Add("larp.exe".to_owned()));
+    fn another_programs_profile_is_changed_only_when_asked() {
+        // NVIDIA's profile for an unrelated game lists victory.exe, Americas' name.
+        assert_eq!(plan(Some("The Culling"), false), Step::Refuse("The Culling".to_owned()));
+        assert_eq!(plan(Some("The Culling"), true), Step::SetIn("The Culling".to_owned()));
+        assert_eq!(plan(Some(PROFILE), true), Step::Already);
+        assert_eq!(plan(None, false), Step::Add);
     }
 
     #[test]
-    fn the_advisor_only_prescribes_install_where_it_reaches() {
-        assert!(install_reaches("victory.exe", "The Culling"));
-        assert!(install_reaches(r"C:\Larp\victory.exe", PROFILE));
-        assert!(!install_reaches(r"C:\Larp\victory.exe", "The Culling"));
+    fn remove_takes_back_only_a_value_a_user_set() {
+        assert_eq!(undo(false, true), Undo::Keep);
+        assert_eq!(undo(false, false), Undo::Keep);
+        assert_eq!(undo(true, true), Undo::RestoreDefault);
+        assert_eq!(undo(true, false), Undo::Delete);
     }
 
     #[test]
-    fn install_keys_keep_full_paths_and_bare_names() {
-        let keys = install_keys(
-            "victory.exe",
-            &["other".to_owned(), r"D:\B\larp.exe".to_owned(), "D:/B/larp.exe".to_owned()],
-        )
-        .unwrap();
-        assert_eq!(keys, ["larp.exe", "victory.exe", "other.exe", r"D:\B\larp.exe"]);
+    fn a_second_profile_for_a_name_explains_itself() {
+        let refused = write_failed("NvAPI_DRS_CreateApplication(victory.exe)", EXECUTABLE_ALREADY_IN_USE).to_string();
+        assert!(refused.contains("one profile per executable name"), "{refused}");
     }
 
     #[test]

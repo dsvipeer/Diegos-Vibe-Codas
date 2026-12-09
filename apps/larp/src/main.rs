@@ -176,12 +176,18 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        /// Remove the "Larp (shader heap)" profile, and put back a heap --foreign set in another program's profile (requires Administrator).
+        #[arg(long, conflicts_with = "mb")]
         remove: bool,
-        /// Extra executables by name or full path; --mb writes only its own profile, by path where a name is in another program's profile.
+        /// Extra executables by name or full path; --mb checks that each full path starts with the new heap.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
+        /// With --mb: also set the heap in the profile the driver already applies to an executable when it belongs to another program (for victory.exe, NVIDIA's profile of an unrelated game).
+        #[arg(long, requires = "mb")]
+        foreign: bool,
+        /// With --mb: make the change and check it in the driver's session, then save nothing.
+        #[arg(long, requires = "mb")]
+        dry_run: bool,
     },
 }
 
@@ -297,13 +303,19 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, remove, exes, foreign, dry_run } => {
+            let mut names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
-                nvprofile::remove()
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(nvprofile::AMERICAS_EXE)) {
+                    names.push(nvprofile::AMERICAS_EXE.to_owned());
+                }
+                nvprofile::remove(&names)
             } else if let Some(mb) = mb {
-                let own = nvprofile::own_path().ok();
-                let keys = nvprofile::install_keys(&nvprofile::own_name(), &exes)?;
-                nvprofile::install(mb, &keys, own.as_deref())
+                let mut checks: Vec<String> = nvprofile::own_path().ok().into_iter().collect();
+                for exe in exes.iter().filter(|e| e.contains(['\\', '/'])) {
+                    checks.push(nvprofile::driver_key(exe)?);
+                }
+                nvprofile::install(mb, &names, &checks, foreign, dry_run)
             } else {
                 nvprofile::status(&exes)
             }
@@ -347,8 +359,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn nv_profile_remove_rejects_install_and_executable_arguments() {
-        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
+    fn nv_profile_remove_rejects_install_arguments() {
+        for args in [["--mb", "1024"]] {
             let parsed = Cli::try_parse_from(["larp", "nv-profile", "--remove", args[0], args[1]]);
             assert_eq!(
                 parsed.err().unwrap().kind(),
@@ -356,6 +368,8 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove", "--exe", "other.exe"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--foreign"]).is_err());
         assert!(
             Cli::try_parse_from(["larp", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
