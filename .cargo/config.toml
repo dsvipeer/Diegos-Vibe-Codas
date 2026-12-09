@@ -1,4 +1,6 @@
 [env]
+# Persist the fork's identity when Americas builds it from a clean checkout.
+LARP_BUILD = "Diego's Vibe Codas v1.3.0-nvidia-4060-custom1-experimental"
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.

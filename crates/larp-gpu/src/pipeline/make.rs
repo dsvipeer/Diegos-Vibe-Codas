@@ -1448,7 +1448,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    set_compiler_load_state(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -1557,7 +1557,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    HOLD.load(Ordering::Acquire)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1586,11 +1586,11 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
+    set_compiler_load_state(&AT_PHASES, true);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    set_compiler_load_state(&AT_PHASES, false);
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -1664,7 +1664,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    set_compiler_load_state(&HOLD, false);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1719,7 +1719,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        set_compiler_load_state(&HOLD, false);
     }
 }
 
@@ -1886,9 +1886,30 @@ impl Queue {
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
     }
+
+    /// Load-only workers must recheck the phase under the queue lock, including
+    /// after a wake. Otherwise a worker asleep at the end of preload can take
+    /// the next gameplay job before noticing that its load phase ended.
+    fn pop_for(&mut self, worker: usize, steady: usize, loading: bool) -> Option<Arc<Pending>> {
+        if leaves(worker, steady, loading) { None } else { self.pop(worker) }
+    }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static LOAD_AVAILABLE: Condvar = Condvar::new();
+
+fn compiler_loading() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Acquire)
+}
+
+/// Publish a phase change with the same lock used by workers before sleeping:
+/// no lost wake when a spare parks just as the render-phase load starts.
+fn set_compiler_load_state(flag: &AtomicBool, loading: bool) {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    flag.store(loading, Ordering::Release);
+    AVAILABLE.notify_all();
+    LOAD_AVAILABLE.notify_all();
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1912,16 +1933,22 @@ fn start(p: &Arc<Pending>, priority: u8) {
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if compiler_loading() {
+            LOAD_AVAILABLE.notify_one();
+        }
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize, steady: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // Separate wait sets keep a gameplay job's notification from being consumed
+    // by a parked preload worker. Preload still uses both sets at full speed.
+    let available = if worker < steady { &AVAILABLE } else { &LOAD_AVAILABLE };
     loop {
-        if let Some(p) = queue.pop(worker) {
+        if let Some(p) = queue.pop_for(worker, steady, compiler_loading()) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = available.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1940,13 +1967,19 @@ fn next(worker: usize) -> Arc<Pending> {
 ///
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// count, of which those past the first park when loading ends. This private
+/// build reduces the first count on native NVIDIA cards up to 8 GiB with up
+/// to 32 GiB system memory; parked workers also serve render-phase loading.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let small_native_nvidia = !crate::host::on_wine()
+        && crate::host::host_if_initialized().is_some_and(|h| {
+            h.is_discrete_nvidia() && (1..=(8u64 << 30)).contains(&h.adapter_memory())
+        });
+    let default = interactive_workers_for(logical, ram_gib, small_native_nvidia);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1962,8 +1995,22 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, small_native_nvidia,
+        "host pipeline workers: gameplay quota; extra workers parked outside loading");
     (workers, while_held)
+}
+
+/// This private RTX 4060 build leaves CPU and commit headroom for gameplay.
+/// A 16-thread/32-GB/8-GB-NVIDIA PC gets four compilers in play, twelve during
+/// the menu or render-phase load. Explicit LARP_PRELOAD_THREADS still wins.
+/// Other vendors, Wine and larger-memory machines keep upstream's policy.
+fn interactive_workers_for(logical: usize, ram_gib: Option<u64>, small_native_nvidia: bool) -> usize {
+    let upstream = default_workers_for(logical, ram_gib);
+    if small_native_nvidia && ram_gib.is_some_and(|gb| gb <= 32) {
+        upstream.min((logical / 4).clamp(2, 4))
+    } else {
+        upstream
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2015,8 +2062,8 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
+/// Whether worker `index` must park: preload-only workers cannot claim work
+/// in play. They remain available for the later render-phase loading screen.
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -2060,12 +2107,8 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = next(i, steady);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2079,7 +2122,7 @@ fn workers() -> bool {
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]); not over a raise
                         // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
+                        let want = raised_now(compiler_loading(), raise_in_hold());
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             set_own_thread_priority(normal);
                         });
@@ -2663,6 +2706,19 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
+    #[test]
+    fn pc4060_gameplay_leaves_cpu_headroom_but_preload_keeps_its_capacity() {
+        assert_eq!(interactive_workers_for(16, Some(31), true), 4);
+        assert_eq!(hold_workers_for(16, Some(31)), 12);
+        assert_eq!(interactive_workers_for(12, Some(31), true), 3);
+        assert_eq!(interactive_workers_for(4, Some(15), true), 2);
+        // The private policy must not change other GPUs/platforms, unknown RAM
+        // or systems outside the memory class it is designed for.
+        for (logical, ram, small) in [(16, Some(31), false), (16, Some(63), true), (16, None, true)] {
+            assert_eq!(interactive_workers_for(logical, ram, small), default_workers_for(logical, ram));
+        }
+    }
+
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
@@ -2701,6 +2757,22 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn pc4060_parked_worker_cannot_steal_a_gameplay_job_or_consume_its_priority() {
+        let mut queue = Queue::new();
+        let compute = pending("compute", "background");
+        let urgent = pending("vertex", "draw-needs-this");
+        queue.push(&compute, QUEUED);
+        queue.push(&urgent, REQUESTED);
+        assert!(queue.pop_for(11, 4, false).is_none());
+        assert_eq!(urgent.queue_state.load(Ordering::Relaxed), REQUESTED);
+        assert_eq!(queue.pop_for(0, 4, false).unwrap().key(), urgent.key());
+        // The same spare participates in a later loading phase: no need to
+        // spawn twelve compiler threads every time the world loads.
+        assert_eq!(queue.pop_for(11, 4, true).unwrap().key(), compute.key());
+        assert!(queue.pop_for(0, 4, false).is_none());
     }
 
     #[test]

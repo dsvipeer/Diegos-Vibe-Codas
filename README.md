@@ -1,4 +1,55 @@
-# LarpCity (`larp`)
+# Diego's Vibe Codas — RTX 4060 experimental fork
+
+This is **Diego's Vibe Codas**, based on LarpCity v1.3.0, commit
+`f2d29fea48a920b608c2e750d25ebfe06e0288c2`. Credits and the upstream README
+are retained below. Licensed GPL-3.0-or-later; this is an independent fork.
+
+The targeted change gives a native Windows / NVIDIA <=8-GiB / <=32-GiB-RAM
+PC fewer pipeline compilers during play and more during loading. A 16-thread
+PC uses **4 in play / 12 during loading**. Extra workers park and can rejoin
+render-phase loading; explicit thread-count overrides still win. This may
+reduce CPU/commit contention, but can also drain the compile queue more slowly.
+**Gameplay performance has not been measured. 25 FPS is a target, not a guarantee.**
+Textures, shader translations and adapter/driver/PIX cache scoping are unchanged.
+
+## Americas Launcher 2.5.x Custom Runner
+
+Use `https://github.com/dsvipeer/Diegos-Vibe-Codas` in **Custom Runner 1**.
+The source generates the native runner as both `larp.exe` and `victory.exe`;
+the latter matches the slot's required `target\release\victory.exe` path and
+`run "...exe" --execute --console series-s` command. No process wrapper is used.
+
+1. Set your game folder/executable in Americas, enter this repository URL,
+   then **Update Source** and **Build**. The standard MSVC workspace build works.
+   Alternatively extract our Windows release ZIP into the downloaded source
+   folder to use its prebuilt `target\release\victory.exe`.
+2. Close Americas and all runners. From that downloaded source folder run:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File tools\americas\setup.ps1`.
+   It downloads the SHA256-pinned official LarpCity v1.3.0 FULL package for runtime
+   dependencies, registers the custom slot, and saves small verified configuration
+   backups. It never copies upstream's executable over the custom build.
+   For an existing FULL installation use `-RuntimeFolder "C:\path\to\Larp"` to
+   avoid downloading it again. `-Slot custom2` or `-Slot custom3` selects another slot.
+3. Reopen Americas and select **Diego's Vibe Codas**. Setup selects Series S,
+   1080p / DLSS Performance / 30-FPS cap / full textures / FG off / haptics off.
+   F9 shows performance; F10 changes the initial picture profile.
+
+Saves/cache default to `%LOCALAPPDATA%\DiegosVibeCodas\data` and `cache`.
+Setup does not migrate personal saves or mods; back up and copy those separately
+with runners closed. `-CacheDir` can reuse a compatible Larp cache without copying
+it. External save folders require `-DataDir ... -AllowExternalDataDir` and should
+be private copies. Other custom slots and unrelated launch options are preserved.
+Release archives exclude personal saves/mods, game assets and vendor DLLs; the
+setup script fetches runtime dependencies from their official upstream package.
+
+Validation before this integration: 1,141 workspace tests passed, 52 ignored;
+diagnostics check/release build passed, including both new scheduler regressions
+and the cache-scoping regression. Both native executable names compile.
+No in-game FPS result is claimed. Shader cache impact from this fork: **NONE**.
+
+---
+
+# Upstream LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)

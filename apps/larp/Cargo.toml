@@ -7,6 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "larp"
+path = "src/main.rs"
+
+# Americas Launcher 2.5.x Custom Runner slots require this executable name.
+# This is the same native runner, not a subprocess wrapper. Keep mod host-name
+# compatibility through LARP_HOST_NAME=larp.exe in the launcher's own options.
+[[bin]]
+name = "victory"
+path = "src/main.rs"
+test = false
+bench = false
+
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
