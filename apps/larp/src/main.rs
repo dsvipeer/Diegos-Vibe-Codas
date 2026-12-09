@@ -179,9 +179,12 @@ enum Command {
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
-        /// Extra executables by name or full path; --mb writes only its own profile, by path where a name is in another program's profile.
+        /// Extra executables by name or full path; --mb writes only its own profile (a name held by another program's gets an entry for folders with larp.exe).
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
+        /// With --mb: make the change and check it in the driver's session, then save nothing.
+        #[arg(long, requires = "mb")]
+        dry_run: bool,
     },
 }
 
@@ -297,13 +300,13 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, remove, exes, dry_run } => {
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
                 let own = nvprofile::own_path().ok();
                 let keys = nvprofile::install_keys(&nvprofile::own_name(), &exes)?;
-                nvprofile::install(mb, &keys, own.as_deref())
+                nvprofile::install(mb, &keys, own.as_deref(), dry_run)
             } else {
                 nvprofile::status(&exes)
             }

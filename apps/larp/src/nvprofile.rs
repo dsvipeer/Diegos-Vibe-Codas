@@ -23,6 +23,7 @@ const OK: i32 = 0;
 const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
+const EXECUTABLE_ALREADY_IN_USE: i32 = -167;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
 /// What a refused write of the driver's settings says to the user: NvAPI
@@ -30,7 +31,11 @@ const INVALID_USER_PRIVILEGE: i32 = -137;
 /// depending on the driver it does so already at the first write (setting,
 /// profile, application), not only when the session is saved.
 fn write_failed(call: &str, status: i32) -> anyhow::Error {
-    if status == INVALID_USER_PRIVILEGE {
+    if status == EXECUTABLE_ALREADY_IN_USE {
+        anyhow::anyhow!(
+            "{call}: the driver keeps one profile per executable name ({status}); a second entry needs a condition such as a file beside it"
+        )
+    } else if status == INVALID_USER_PRIVILEGE {
         anyhow::anyhow!(
             "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
         )
@@ -75,6 +80,20 @@ struct Setting {
     current: [u8; 4100],
 }
 
+/// `NVDRS_APPLICATION_V2`: V1 and `fileInFolder`, the files that must sit beside the
+/// executable for the entry to apply. The driver keeps one profile per executable
+/// name (`EXECUTABLE_ALREADY_IN_USE`) unless such a condition tells the entries apart.
+#[repr(C)]
+struct ApplicationInFolder {
+    version: u32,
+    is_predefined: u32,
+    app_name: Unicode,
+    friendly_name: Unicode,
+    launcher: Unicode,
+    file_in_folder: Unicode,
+}
+
+const _: () = assert!(size_of::<ApplicationInFolder>() == 16392);
 const _: () = assert!(size_of::<Profile>() == 4116);
 const _: () = assert!(size_of::<Application>() == 12296);
 const _: () = assert!(size_of::<Setting>() == 12320);
@@ -235,6 +254,28 @@ fn install_reaches(matched_app: &str, profile: &str) -> bool {
     profile == PROFILE || !matched_app.contains('\\')
 }
 
+/// The file whose presence beside an executable marks a larp build: Americas and
+/// `cargo build` put `larp.exe` beside `victory.exe` in `target\\release`.
+const LARP_MARKER: &str = "larp.exe";
+
+/// A path entry as the driver can keep it: the executable's name, applied only
+/// where [`LARP_MARKER`] sits in the same folder.
+fn folder_entry(path: &str, exists: impl Fn(&std::path::Path) -> bool) -> Result<(String, &'static str)> {
+    let path = std::path::Path::new(path);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("the executable path has no file name")?;
+    if name.eq_ignore_ascii_case(LARP_MARKER) {
+        bail!("{name} cannot be told apart by itself beside it; give it a profile of its own name");
+    }
+    let folder = path.parent().context("the executable path has no folder")?;
+    if !exists(&folder.join(LARP_MARKER)) {
+        bail!("no {LARP_MARKER} beside {}: the driver could not tell this {name} from the other program's", path.display());
+    }
+    Ok((name.to_owned(), LARP_MARKER))
+}
+
 type Session = *mut c_void;
 type Handle = *mut c_void;
 
@@ -263,7 +304,7 @@ struct Api {
     find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
-    create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
+    create_application: unsafe extern "C" fn(Session, Handle, *mut c_void) -> i32,
     find_application: unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
     set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
@@ -312,7 +353,7 @@ impl Api {
                 find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
                 create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
                 delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
+                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut c_void) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
                 find_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32>(get(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName")?),
                 set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32>(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
                 get_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32>(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
@@ -441,12 +482,47 @@ impl Drs {
         app.version = version::<Application>(1);
         app.app_name = *unicode(exe);
         app.friendly_name = *unicode(exe);
-        let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
+        let status = unsafe {
+            (self.api.create_application)(self.session, profile, (&mut *app as *mut Application).cast())
+        };
         if status != OK {
             let call = format!("NvAPI_DRS_CreateApplication({exe})");
             return Err(write_failed(&call, status));
         }
         Ok(())
+    }
+
+    fn add_app_in_folder(&self, profile: Handle, exe: &str, beside: &str) -> Result<()> {
+        let mut app = zeroed::<ApplicationInFolder>();
+        app.version = version::<ApplicationInFolder>(2);
+        app.app_name = *unicode(exe);
+        app.friendly_name = *unicode(&format!("{exe} (larp, beside {beside})"));
+        app.file_in_folder = *unicode(beside);
+        let status = unsafe {
+            (self.api.create_application)(self.session, profile, (&mut *app as *mut ApplicationInFolder).cast())
+        };
+        if status != OK {
+            let call = format!("NvAPI_DRS_CreateApplication({exe}, beside {beside})");
+            return Err(write_failed(&call, status));
+        }
+        Ok(())
+    }
+
+    /// Where the driver's match for `key` falls short of our profile with `bytes`, why.
+    fn short_of_ours(&self, key: &str, bytes: u32) -> Result<Option<String>> {
+        Ok(match self.application(key)? {
+            None => Some("no profile matches it".to_owned()),
+            Some(app) => {
+                let name = self.profile_name(app.profile)?;
+                if name != PROFILE {
+                    Some(format!("the driver applies \"{name}\" (matched \"{}\")", app.name))
+                } else if self.heap(app.profile)? != Some(bytes) {
+                    Some(format!("\"{PROFILE}\" matches, with the shader heap {}", describe(self.heap(app.profile)?)))
+                } else {
+                    None
+                }
+            }
+        })
     }
 
     fn delete_profile(&self, profile: Handle) -> Result<()> {
@@ -500,7 +576,7 @@ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     }
 }
 
-pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
+pub fn install(mb: u32, keys: &[String], own_path: Option<&str>, dry_run: bool) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
     }
@@ -517,6 +593,8 @@ pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
             .transpose()
     };
     let mut added: Vec<String> = Vec::new();
+    // Every full path must resolve to our profile before anything is saved.
+    let mut checks: Vec<String> = own_path.map(str::to_owned).into_iter().collect();
     for exe in keys {
         let found = matched(exe)?;
         let mut step = plan(exe, found.as_ref().map(|(a, p)| (a.as_str(), p.as_str())), own_path);
@@ -530,15 +608,18 @@ pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
         match step {
             Step::Already => println!("{exe}: already in \"{PROFILE}\""),
             Step::Add(key) if added.iter().any(|k| k.eq_ignore_ascii_case(&key)) => {}
+            Step::Add(key) if key.contains('\\') => {
+                let (name, beside) = folder_entry(&key, |p| p.is_file())?;
+                drs.add_app_in_folder(ours, &name, beside)?;
+                println!(
+                    "{exe}: the name is in another program's profile, left as it is; added \"{name}\" to \"{PROFILE}\" where {beside} sits beside it"
+                );
+                checks.push(key.clone());
+                added.push(key);
+            }
             Step::Add(key) => {
                 drs.add_app(ours, &key)?;
-                if key == *exe {
-                    println!("{exe}: added to \"{PROFILE}\"");
-                } else {
-                    println!(
-                        "{exe}: the name is in another program's profile, left as it is; added \"{key}\" to \"{PROFILE}\" instead"
-                    );
-                }
+                println!("{exe}: added to \"{PROFILE}\"");
                 added.push(key);
             }
             Step::Refuse(profile) => println!(
@@ -546,24 +627,28 @@ pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
             ),
         }
     }
+    for key in &checks {
+        if let Some(why) = drs.short_of_ours(key, bytes)? {
+            bail!("{key}: {why}; nothing was saved, the driver's settings are as they were");
+        }
+        println!("{key}: matches \"{PROFILE}\" with {mb} MiB");
+    }
+    if dry_run {
+        println!("--dry-run: nothing saved");
+        return Ok(());
+    }
     drs.save()?;
     drop(drs);
-    println!("shader heap set to {mb} MiB in \"{PROFILE}\"; `larp nv-profile --remove` takes it away.");
-    // Read back what the driver will apply to this executable at launch.
-    if let Some(own) = own_path {
-        let drs = Drs::open()?;
-        match drs.application(own)? {
-            Some(app) if drs.profile_name(app.profile)? == PROFILE && drs.heap(app.profile)? == Some(bytes) => {
-                println!("{own}: the driver now applies \"{PROFILE}\" ({mb} MiB). Start the game again for it to apply.");
-            }
-            Some(app) => bail!(
-                "{own}: the driver still applies the profile \"{}\" (matched \"{}\"); the heap did not reach it. `larp nv-profile --remove` takes our profile away again.",
-                drs.profile_name(app.profile)?,
-                app.name
-            ),
-            None => bail!("{own}: the driver matches no profile after the change; `larp nv-profile --remove` takes ours away again."),
+    // Read back from the driver's saved settings, as a new launch will see them.
+    let drs = Drs::open()?;
+    for key in &checks {
+        if let Some(why) = drs.short_of_ours(key, bytes)? {
+            bail!("{key}: after saving, {why}. `larp nv-profile --remove` takes our profile away again.");
         }
     }
+    println!(
+        "shader heap set to {mb} MiB in \"{PROFILE}\". Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+    );
     Ok(())
 }
 
@@ -680,6 +765,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(keys, ["larp.exe", "victory.exe", "other.exe", r"D:\B\larp.exe"]);
+    }
+
+    #[test]
+    fn a_path_entry_needs_larp_beside_it() {
+        let path = r"C:\Americas\custom\target\release\victory.exe";
+        let (name, beside) = folder_entry(path, |p| p.ends_with(r"release\larp.exe")).unwrap();
+        assert_eq!((name.as_str(), beside), ("victory.exe", "larp.exe"));
+        let missing = folder_entry(path, |_| false).unwrap_err().to_string();
+        assert!(missing.contains("no larp.exe beside"), "{missing}");
+        assert!(folder_entry(r"C:\Larp\larp.exe", |_| true).is_err());
+    }
+
+    #[test]
+    fn a_second_profile_for_a_name_explains_itself() {
+        let refused = write_failed("NvAPI_DRS_CreateApplication(victory.exe)", EXECUTABLE_ALREADY_IN_USE).to_string();
+        assert!(refused.contains("one profile per executable name"), "{refused}");
     }
 
     #[test]
