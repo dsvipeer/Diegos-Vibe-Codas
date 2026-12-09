@@ -99,8 +99,10 @@ try {
     if (!(Test-Path -LiteralPath $replace)) { $replace = Join-Path $RuntimeFolder 'shader-replace' }
     $replaceDest = Join-Path $bin 'shader-replace'
     New-Item -ItemType Directory -Force -Path $replaceDest | Out-Null
-    foreach ($f in Get-ChildItem -LiteralPath $replace -File) {
-        $target = Join-Path $replaceDest $f.Name
+    foreach ($f in Get-ChildItem -LiteralPath $replace -File -Recurse) {
+        $relative = $f.FullName.Substring(([IO.Path]::GetFullPath($replace)).Length+1)
+        $target = Join-Path $replaceDest $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
         if ($f.FullName -ne $target) { Copy-Item -LiteralPath $f.FullName -Destination $target }
         if ((Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $target).Hash) { throw 'Replacement shader copy mismatch.' }
     }
