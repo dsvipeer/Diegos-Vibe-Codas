@@ -18,6 +18,8 @@ Use `https://github.com/dsvipeer/Diegos-Vibe-Codas` in **Custom Runner 1**.
 The source generates the native runner as both `larp.exe` and `victory.exe`;
 the latter matches the slot's required `target\release\victory.exe` path and
 `run "...exe" --execute --console series-s` command. No process wrapper is used.
+Tested integration target: Americas 2.5.5. Its GUI console selector is disabled,
+so setup supplies `--console series-s` through the slot's launch options.
 
 1. Set your game folder/executable in Americas, enter this repository URL,
    then **Update Source** and **Build**. The standard MSVC workspace build works.

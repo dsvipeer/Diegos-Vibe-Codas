@@ -129,7 +129,9 @@ Set-Property $config $urlKey 'https://github.com/dsvipeer/Diegos-Vibe-Codas'
 foreach ($key in @('ConsoleMode','SeriesS','RunnerGpu','InstalledVersions')) {
     if (!$config.$key) { Set-Property $config $key ([pscustomobject]@{}) }
 }
-Set-Property $config.ConsoleMode $Slot 's'
+# 2.5.5 hardcodes the GUI console selector to off. Pass the choice explicitly;
+# older versions that honor this field must not append a duplicate --console.
+Set-Property $config.ConsoleMode $Slot 'off'
 Set-Property $config.SeriesS $Slot $true
 Set-Property $config.RunnerGpu $Slot 'nvidia'
 Set-Property $config.InstalledVersions $Slot $head
@@ -160,6 +162,7 @@ $previous = $store.runners.$Slot
 $mergedEnv = if ($previous -and $previous.env) { $previous.env } else { [pscustomobject]@{} }
 foreach ($key in $envOptions.Keys) { Set-Property $mergedEnv $key $envOptions[$key] }
 $extra = if ($previous -and $previous.extraArgs) { $previous.extraArgs } else { '' }
+if ($extra -notmatch '(^|\s)--console(?:\s|=)') { $extra = ('--console series-s ' + $extra).Trim() }
 Set-Property $store.runners $Slot ([pscustomobject]@{env=$mergedEnv;extraArgs=$extra})
 Write-Utf8 $optionsPath ($store | ConvertTo-Json -Depth 20)
 Write-Utf8 $configPath ($config | ConvertTo-Json -Depth 20)
