@@ -177,6 +177,64 @@ fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The keys `install` writes: the bare names as before, and any `--exe` given as a full path.
+pub fn install_keys(own: &str, extra: &[String]) -> Result<Vec<String>> {
+    let (paths, bare): (Vec<&String>, Vec<&String>) =
+        extra.iter().partition(|e| e.contains(['\\', '/']));
+    let bare: Vec<String> = bare.into_iter().cloned().collect();
+    let mut keys = exe_names(Some(own), &bare);
+    for path in paths {
+        let key = lookup_name(path)?;
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// What `install` does for one application key.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// The key already resolves to our profile.
+    Already,
+    /// Add this key (a bare name or a full path) to our profile.
+    Add(String),
+    /// Leave it: the key belongs to this other profile, which is not ours to edit.
+    Refuse(String),
+}
+
+fn basename(key: &str) -> &str {
+    key.rsplit('\\').next().unwrap_or(key)
+}
+
+/// `--mb` used to write the heap into whatever profile held the name, such as
+/// NVIDIA's own profile for an unrelated game whose executable is also called
+/// `victory.exe`; `--remove` never undid that. It now only writes our profile.
+/// A name held by another program's profile gets a path-specific entry in ours
+/// (the driver applies the most specific match at launch); that is offered for
+/// the running executable, whose path is known, or for a full path passed with `--exe`.
+///
+/// `matched` is the driver's match for `key`: the application's own key and its profile.
+fn plan(key: &str, matched: Option<(&str, &str)>, own_path: Option<&str>) -> Step {
+    match matched {
+        None => Step::Add(key.to_owned()),
+        Some((_, profile)) if profile == PROFILE => Step::Already,
+        // A path-specific entry elsewhere: a second one in ours cannot be made, and that one is not ours.
+        Some((app, profile)) if app.contains('\\') => Step::Refuse(profile.to_owned()),
+        Some(_) if key.contains('\\') => Step::Add(key.to_owned()),
+        Some((_, profile)) => match own_path {
+            Some(own) if basename(own).eq_ignore_ascii_case(key) => Step::Add(own.to_owned()),
+            _ => Step::Refuse(profile.to_owned()),
+        },
+    }
+}
+
+/// Whether `install` changes the profile the driver matched: ours, or a bare
+/// name elsewhere that a path entry in ours outranks.
+fn install_reaches(matched_app: &str, profile: &str) -> bool {
+    profile == PROFILE || !matched_app.contains('\\')
+}
+
 type Session = *mut c_void;
 type Handle = *mut c_void;
 
@@ -307,30 +365,26 @@ impl Drs {
         }
     }
 
-    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
-        self.application(exe)?.map(|a| Ok((a.profile, self.profile_name(a.profile)?))).transpose()
-    }
-
     fn report_heap(&self, exe: &str, label: Option<&str>) -> Result<(Option<u32>, bool)> {
         let (app, same_profile) = effective_application(exe, |key| self.application(key))?;
         // A basename status row may be used to verify --mb, but never for a different profile.
         let label = label.unwrap_or_else(|| if same_profile { exe.rsplit('\\').next().unwrap_or(exe) } else { exe });
-        let bytes = if let Some(app) = app {
+        let (bytes, reachable) = if let Some(app) = app {
             let name = self.profile_name(app.profile)?;
             let bytes = self.heap(app.profile)?;
             println!(
                 "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
                 app.name, describe(bytes)
             );
-            bytes
+            (bytes, same_profile || install_reaches(&app.name, &name))
         } else {
             println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
-            None
+            (None, true)
         };
-        if !same_profile {
-            eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
+        if !reachable {
+            eprintln!("{label}: the driver matched this path in another program's profile; `nv-profile --mb` does not edit other profiles, so change that entry in NVIDIA Profile Inspector instead.");
         }
-        Ok((bytes.map(|b| b >> 20), same_profile))
+        Ok((bytes.map(|b| b >> 20), reachable))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -433,7 +487,7 @@ pub fn status(extra: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
+/// Effective heap in MiB (unset means driver default), and whether `install` can change it.
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
 pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     let drs = Drs::open().ok()?;
@@ -446,7 +500,7 @@ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     }
 }
 
-pub fn install(mb: u32, exes: &[String]) -> Result<()> {
+pub fn install(mb: u32, keys: &[String], own_path: Option<&str>) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
     }
@@ -457,25 +511,59 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
         None => drs.create_profile(PROFILE)?,
     };
     drs.set_heap(ours, bytes)?;
-    for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
-            Some((handle, name)) => {
-                drs.set_heap(handle, bytes)?;
-                println!(
-                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
-                );
+    let matched = |key: &str| -> Result<Option<(String, String)>> {
+        drs.application(key)?
+            .map(|app| Ok((app.name, drs.profile_name(app.profile)?)))
+            .transpose()
+    };
+    let mut added: Vec<String> = Vec::new();
+    for exe in keys {
+        let found = matched(exe)?;
+        let mut step = plan(exe, found.as_ref().map(|(a, p)| (a.as_str(), p.as_str())), own_path);
+        // Redirected to the running executable's path: check that key as well.
+        if let Step::Add(key) = &step
+            && key != exe
+        {
+            let found = matched(key)?;
+            step = plan(key, found.as_ref().map(|(a, p)| (a.as_str(), p.as_str())), None);
+        }
+        match step {
+            Step::Already => println!("{exe}: already in \"{PROFILE}\""),
+            Step::Add(key) if added.iter().any(|k| k.eq_ignore_ascii_case(&key)) => {}
+            Step::Add(key) => {
+                drs.add_app(ours, &key)?;
+                if key == *exe {
+                    println!("{exe}: added to \"{PROFILE}\"");
+                } else {
+                    println!(
+                        "{exe}: the name is in another program's profile, left as it is; added \"{key}\" to \"{PROFILE}\" instead"
+                    );
+                }
+                added.push(key);
             }
-            None => {
-                drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
-            }
+            Step::Refuse(profile) => println!(
+                "{exe}: in the profile \"{profile}\", which belongs to another program: not changed (pass this executable's full path with --exe to give it an entry of its own)"
+            ),
         }
     }
     drs.save()?;
-    println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
-    );
+    drop(drs);
+    println!("shader heap set to {mb} MiB in \"{PROFILE}\"; `larp nv-profile --remove` takes it away.");
+    // Read back what the driver will apply to this executable at launch.
+    if let Some(own) = own_path {
+        let drs = Drs::open()?;
+        match drs.application(own)? {
+            Some(app) if drs.profile_name(app.profile)? == PROFILE && drs.heap(app.profile)? == Some(bytes) => {
+                println!("{own}: the driver now applies \"{PROFILE}\" ({mb} MiB). Start the game again for it to apply.");
+            }
+            Some(app) => bail!(
+                "{own}: the driver still applies the profile \"{}\" (matched \"{}\"); the heap did not reach it. `larp nv-profile --remove` takes our profile away again.",
+                drs.profile_name(app.profile)?,
+                app.name
+            ),
+            None => bail!("{own}: the driver matches no profile after the change; `larp nv-profile --remove` takes ours away again."),
+        }
+    }
     Ok(())
 }
 
@@ -547,6 +635,51 @@ mod tests {
         assert_eq!(found.unwrap().name, path);
         assert!(!can_install);
         assert!(effective_application(path, |_| bail!("effective lookup failed")).is_err());
+    }
+
+    #[test]
+    fn install_never_writes_another_programs_profile() {
+        let own = r"C:\Larp\target\release\victory.exe";
+        // The bug: NVIDIA's profile for another game also lists victory.exe.
+        assert_eq!(
+            plan("victory.exe", Some(("victory.exe", "The Culling")), Some(own)),
+            Step::Add(own.to_owned())
+        );
+        // Another name held by a foreign profile, with no known path: left alone.
+        assert_eq!(
+            plan("larp.exe", Some(("larp.exe", "Some Game")), Some(own)),
+            Step::Refuse("Some Game".to_owned())
+        );
+        // A full path given by the user outranks a bare name elsewhere.
+        assert_eq!(
+            plan(r"D:\B\larp.exe", Some(("larp.exe", "Some Game")), None),
+            Step::Add(r"D:\B\larp.exe".to_owned())
+        );
+        // A path entry in another profile is not ours to replace.
+        assert_eq!(
+            plan(own, Some((own, "The Culling")), None),
+            Step::Refuse("The Culling".to_owned())
+        );
+        assert_eq!(plan("larp.exe", Some(("larp.exe", PROFILE)), Some(own)), Step::Already);
+        assert_eq!(plan(own, Some(("victory.exe", PROFILE)), None), Step::Already);
+        assert_eq!(plan("larp.exe", None, Some(own)), Step::Add("larp.exe".to_owned()));
+    }
+
+    #[test]
+    fn the_advisor_only_prescribes_install_where_it_reaches() {
+        assert!(install_reaches("victory.exe", "The Culling"));
+        assert!(install_reaches(r"C:\Larp\victory.exe", PROFILE));
+        assert!(!install_reaches(r"C:\Larp\victory.exe", "The Culling"));
+    }
+
+    #[test]
+    fn install_keys_keep_full_paths_and_bare_names() {
+        let keys = install_keys(
+            "victory.exe",
+            &["other".to_owned(), r"D:\B\larp.exe".to_owned(), "D:/B/larp.exe".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(keys, ["larp.exe", "victory.exe", "other.exe", r"D:\B\larp.exe"]);
     }
 
     #[test]
